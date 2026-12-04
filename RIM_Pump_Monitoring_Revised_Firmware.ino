@@ -3,7 +3,8 @@
   ESP32-WROOM-32 + YF-S201 + INA219 + cable-type float switch + Blynk
 
   MONITORING ONLY: reads sensors, classifies selected conditions locally,
-  and reports to Blynk. It does not start, stop, or control the pump.
+  checks available sensor signals/communication, and reports to Blynk.
+  It does not start, stop, or control the pump.
 
   PIN ASSIGNMENTS
   INA219 SDA       GPIO 21
@@ -57,6 +58,8 @@ constexpr uint32_t BLYNK_UPDATE_INTERVAL_MS = 1000UL;
 constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000UL;
 constexpr uint32_t BLYNK_RETRY_INTERVAL_MS = 5000UL;
 constexpr uint32_t EVENT_COOLDOWN_MS = 60000UL;
+constexpr uint32_t INA219_HEALTH_CHECK_INTERVAL_MS = 5000UL;
+constexpr uint8_t FLOW_NO_PULSE_WARNING_WINDOWS = 2;
 
 // Condition bit flags sent to Blynk V8
 constexpr uint16_t FLAG_LOW_WATER = 1U << 0;
@@ -78,6 +81,17 @@ bool floatLowWater = false;
 bool pumpCurrentDetected = false;
 bool wifiBeginIssued = false;
 
+// Sensor-health monitoring states. These checks do not independently prove
+// that a sensor is defective; they report communication/signal conditions.
+bool flowSignalWarning = false;
+uint8_t consecutiveNoPulseWindows = 0;
+int floatPinState = HIGH;
+
+String ina219HealthText = "NOT CHECKED";
+String flowHealthText = "WAITING FOR FIRST FLOW WINDOW";
+String floatHealthText = "INPUT NOT CHECKED";
+String overallSensorHealthText = "CHECKING SENSORS";
+
 float currentRaw_mA = 0.0f;
 float currentFiltered_mA = 0.0f;
 float pumpBusVoltage_V = 0.0f;
@@ -96,6 +110,7 @@ uint32_t lastBlynkUpdateMs = 0;
 uint32_t lastWiFiAttemptMs = 0;
 uint32_t lastBlynkAttemptMs = 0;
 uint32_t lastEventMs = 0;
+uint32_t lastINA219HealthCheckMs = 0;
 
 bool timeDue(uint32_t now, uint32_t previous, uint32_t interval) {
   return static_cast<uint32_t>(now - previous) >= interval;
@@ -110,9 +125,58 @@ void IRAM_ATTR flowPulseISR() {
   flowPulseCount++;
 }
 
-bool isFloatLowWaterActive() {
-  const int pinState = digitalRead(PIN_FLOAT);
-  return FLOAT_LOW_IS_ACTIVE_LOW ? (pinState == LOW) : (pinState == HIGH);
+/*
+  INA219 health check:
+  - Checks whether the device acknowledges its I2C address.
+  - If it becomes unavailable, current readings are marked unavailable.
+  - If it reappears, the library is initialized and calibrated again.
+  This checks I2C communication, not the accuracy of current measurements.
+*/
+void checkINA219Health(uint32_t now) {
+  if (!timeDue(now, lastINA219HealthCheckMs,
+               INA219_HEALTH_CHECK_INTERVAL_MS)) return;
+
+  lastINA219HealthCheckMs = now;
+
+  Wire.beginTransmission(INA219_I2C_ADDRESS);
+  const uint8_t i2cResult = Wire.endTransmission();
+  const bool deviceAcknowledged = (i2cResult == 0);
+
+  if (!deviceAcknowledged) {
+    if (ina219Ready) {
+      Serial.println("INA219 communication lost.");
+    }
+    ina219Ready = false;
+    haveCurrentSample = false;
+    pumpCurrentDetected = false;
+    ina219HealthText = "COMMUNICATION NOT DETECTED";
+    return;
+  }
+
+  if (!ina219Ready) {
+    if (ina219.begin()) {
+      ina219.setCalibration_32V_2A();
+      ina219Ready = true;
+      haveCurrentSample = false;
+      ina219HealthText = "COMMUNICATION RESTORED";
+      Serial.println("INA219 communication restored and initialized.");
+    } else {
+      ina219HealthText = "I2C ACKNOWLEDGED; INITIALIZATION FAILED";
+      Serial.println("INA219 acknowledged but library initialization failed.");
+    }
+  } else {
+    ina219HealthText = "I2C COMMUNICATION OK";
+  }
+}
+
+void updateOverallSensorHealth() {
+  if (!ina219Ready) {
+    overallSensorHealthText = "CHECK INA219 COMMUNICATION";
+  } else if (flowSignalWarning) {
+    overallSensorHealthText = "CHECK FLOW SIGNAL";
+  } else {
+    overallSensorHealthText = "NO COMMUNICATION/SIGNAL WARNING";
+  }
 }
 
 void initializeSensors() {
@@ -135,6 +199,14 @@ void initializeSensors() {
 
   // Assumes a dry-contact float-switch connection using the internal pull-up.
   pinMode(PIN_FLOAT, INPUT_PULLUP);
+  floatPinState = digitalRead(PIN_FLOAT);
+  floatLowWater = FLOAT_LOW_IS_ACTIVE_LOW
+                    ? (floatPinState == LOW)
+                    : (floatPinState == HIGH);
+  floatHealthText = (floatPinState == LOW)
+                      ? "GPIO INPUT READABLE: LOW"
+                      : "GPIO INPUT READABLE: HIGH";
+
   Serial.println("Sensor initialization completed.");
 }
 
@@ -166,7 +238,17 @@ void sampleCurrent(uint32_t now) {
 void sampleFloatSwitch(uint32_t now) {
   if (!timeDue(now, lastFloatSampleMs, FLOAT_SAMPLE_INTERVAL_MS)) return;
   lastFloatSampleMs = now;
-  floatLowWater = isFloatLowWaterActive();
+  floatPinState = digitalRead(PIN_FLOAT);
+  floatLowWater = FLOAT_LOW_IS_ACTIVE_LOW
+                    ? (floatPinState == LOW)
+                    : (floatPinState == HIGH);
+
+  // A digital input always resolves to HIGH or LOW. This confirms that the
+  // ESP32 can read a logic level, but cannot prove the mechanical contact
+  // is healthy or detect every open/short/stuck-contact fault.
+  floatHealthText = (floatPinState == LOW)
+                      ? "GPIO INPUT READABLE: LOW"
+                      : "GPIO INPUT READABLE: HIGH";
 }
 
 void calculateFlowWindow(uint32_t now) {
@@ -192,6 +274,39 @@ void calculateFlowWindow(uint32_t now) {
   pumpFlow_Lmin = (pulseSnapshot * 60.0f) /
                   (FLOW_PULSES_PER_LITER * elapsedSeconds);
   haveFlowWindow = true;
+
+  // A missing pulse signal while pump current is detected may indicate
+  // absent flow OR a flow-sensor/wiring problem. It is not labelled a
+  // confirmed sensor failure because those causes cannot be distinguished
+  // from these sensors alone.
+  if (pulseSnapshot > 0) {
+    consecutiveNoPulseWindows = 0;
+    flowSignalWarning = false;
+    flowHealthText = "PULSE SIGNAL DETECTED";
+  } else if (!pumpCurrentDetected) {
+    consecutiveNoPulseWindows = 0;
+    flowSignalWarning = false;
+    flowHealthText = "NOT EVALUATED: PUMP CURRENT NOT DETECTED";
+  } else if (floatLowWater) {
+    consecutiveNoPulseWindows = 0;
+    flowSignalWarning = false;
+    flowHealthText = "NOT EVALUATED: LOW WATER INDICATED";
+  } else {
+    if (consecutiveNoPulseWindows < FLOW_NO_PULSE_WARNING_WINDOWS) {
+      consecutiveNoPulseWindows++;
+    }
+
+    if (consecutiveNoPulseWindows >= FLOW_NO_PULSE_WARNING_WINDOWS) {
+      flowSignalWarning = true;
+      flowHealthText =
+        "NO PULSES WHILE CURRENT DETECTED: CHECK FLOW PATH/SENSOR";
+    } else {
+      flowSignalWarning = false;
+      flowHealthText = "NO PULSES: WAITING FOR CONFIRMATION";
+    }
+  }
+
+  updateOverallSensorHealth();
 }
 
 /*
@@ -301,6 +416,10 @@ void handleConditionEvents(uint32_t now) {
       Blynk.logEvent("sensor_error",
         "Sensor data unavailable or current polarity needs checking.");
     }
+    if (flowSignalWarning) {
+      Blynk.logEvent("sensor_error",
+        "No flow pulses while pump current is detected. Check the flow path, sensor, and wiring; this does not confirm sensor failure.");
+    }
 
     lastEventMs = now;
     lastNotifiedStatus = currentStatusText;
@@ -318,6 +437,10 @@ void handleConditionEvents(uint32_t now) {
   V6 Flow pulses in latest window (Integer)
   V7 Wi-Fi signal strength (Integer, dBm)
   V8 Condition flags (Integer bitmask)
+  V9 Overall sensor-health summary (String)
+  V10 INA219 communication status (String)
+  V11 YF-S201 pulse-signal status (String)
+  V12 Float-switch GPIO input status (String; not a contact self-test)
 */
 void updateBlynkDashboard(uint32_t now) {
   if (!timeDue(now, lastBlynkUpdateMs, BLYNK_UPDATE_INTERVAL_MS)) return;
@@ -333,6 +456,10 @@ void updateBlynkDashboard(uint32_t now) {
   Blynk.virtualWrite(V6, pulsesInLastWindow);
   Blynk.virtualWrite(V7, WiFi.RSSI());
   Blynk.virtualWrite(V8, currentConditionFlags);
+  Blynk.virtualWrite(V9, overallSensorHealthText);
+  Blynk.virtualWrite(V10, ina219HealthText);
+  Blynk.virtualWrite(V11, flowHealthText);
+  Blynk.virtualWrite(V12, floatHealthText);
 }
 
 void maintainNetwork(uint32_t now) {
@@ -372,6 +499,7 @@ void setup() {
   lastBlynkUpdateMs = now;
   lastWiFiAttemptMs = now;
   lastBlynkAttemptMs = now;
+  lastINA219HealthCheckMs = now;
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -379,12 +507,17 @@ void setup() {
 
   Serial.println("Setup completed.");
   Serial.println("Local sensor sampling and classification are active.");
+  Serial.println("Sensor health checks: INA219 I2C, YF-S201 pulse signal,");
+  Serial.println("and float-switch GPIO logic level.");
+  Serial.println("NOTE: Flow signal warning is not proof of sensor failure.");
+  Serial.println("NOTE: Float-switch contact faults cannot be self-tested here.");
 }
 
 void loop() {
   const uint32_t now = millis();
 
   // Local monitoring continues independently of Blynk availability.
+  checkINA219Health(now);
   sampleCurrent(now);
   sampleFloatSwitch(now);
   calculateFlowWindow(now);
